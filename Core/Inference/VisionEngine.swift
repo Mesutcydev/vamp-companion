@@ -110,9 +110,9 @@ final class VisionEngine: @unchecked Sendable {
         let gate = currentGate()
         return try await gate.run {
             guard let session = self.session else { throw EngineError.notLoaded }
-            // One-shot: a fresh ChatSession per call keeps no conversational
-            // state — each describe is independent (and cheaper than paying
-            // KV replay for a sidecar).
+            // One-shot: clear prior conversation/KV state before each independent
+            // describe call so the vision sidecar never accumulates stale context.
+            await session.clear()
             return try await session.respond(
                 to: prompt,
                 image: .url(imageURL))

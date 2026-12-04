@@ -53,10 +53,16 @@ struct CompanionSettingsView: View {
                 }
                 AppUpdateSettings()
                 HStack(spacing: 16) {
+                    Button("Diagnostics…") { navigation.showsDiagnostics = true }
+                        .buttonStyle(CompanionArcadeButtonStyle())
+                    Spacer()
                     Link("Privacy policy", destination: CompanionDistribution.privacyURL)
                     Link("Support", destination: CompanionDistribution.websiteURL)
                 }.font(.callout)
-            }.padding(CompanionBrand.pageInset)
+            }
+            .frame(maxWidth: CompanionBrand.maxContentWidth, alignment: .leading)
+            .padding(CompanionBrand.pageInset)
+            .frame(maxWidth: .infinity)
         }
         .accessibilityIdentifier("companion-settings")
     }
@@ -73,7 +79,8 @@ private struct CompanionGeneralSettings: View {
                     Text("System").tag(AppAppearance.system)
                     Text("Light").tag(AppAppearance.light)
                     Text("Dark").tag(AppAppearance.dark)
-                }.labelsHidden().frame(width: 160)
+                    Text("Black (OLED)").tag(AppAppearance.oled)
+                }.labelsHidden().frame(width: 170)
             }
             SettingToggle(label: "Launch at login", isOn: Binding(
                 get: { loginItem.enabled }, set: { loginItem.setEnabled($0) }))
@@ -128,8 +135,8 @@ struct CompanionPermissionsSettings: View {
                 }
             }
             if settings.remoteMacControlEnabled {
-                SettingToggle(label: "Remote unlock over Tailscale", isOn: $settings.remoteMacUnlockEnabled)
-                Text("Remote unlock requires Tailscale. Submitted passwords are never stored.")
+                SettingToggle(label: "Remote unlock (Tailscale or TLS 1.3)", isOn: $settings.remoteMacUnlockEnabled)
+                Text("Remote unlock requires Tailscale or a QR-pinned TLS 1.3 connection. Cleartext LAN HTTP unlock is always blocked; submitted passwords are never stored.")
                     .font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
             }
         }
@@ -153,11 +160,21 @@ private struct CompanionPermissionRow: View {
 
     var body: some View {
         HStack {
-            Text(title)
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .foregroundStyle(granted ? CompanionBrand.green : CompanionBrand.amber)
+            }
             Spacer()
-            if granted { Text("Granted").foregroundStyle(Theme.textSecondary) }
-            else if needsRelaunch { Text("Quit and reopen to finish").foregroundStyle(CompanionBrand.accentInk) }
-            else { Button("Grant…", action: grant).buttonStyle(.bordered) }
+            if granted {
+                Text("Granted").font(.system(size: 12, weight: .medium)).foregroundStyle(CompanionBrand.secondary)
+            } else if needsRelaunch {
+                Button("Relaunch Companion") { CompanionRelauncher.relaunch() }
+                    .buttonStyle(CompanionArcadeButtonStyle(primary: true))
+            } else {
+                Button("Grant…", action: grant).buttonStyle(CompanionArcadeButtonStyle())
+            }
         }.font(.system(size: 14))
     }
 }

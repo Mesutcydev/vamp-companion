@@ -42,10 +42,13 @@ struct ToolExecutor {
 
     init(tools: [any AgentTool], context: ToolContext, cache: ToolResultCache = .shared) {
         var map: [String: any AgentTool] = [:]
-        // Duplicate registrations are a programming error: the last one
-        // silently wins today, which hides tool-name collisions. Reject them.
+        // Gracefully skip duplicate external/MCP tool registrations instead of
+        // crashing the process via precondition on untrusted server tool lists.
         for tool in tools {
-            precondition(map[tool.name] == nil, "duplicate tool registration: \(tool.name)")
+            guard map[tool.name] == nil else {
+                Log.app.warning("Skipping duplicate tool registration: \(tool.name, privacy: .public)")
+                continue
+            }
             map[tool.name] = tool
         }
         self.tools = map
@@ -146,13 +149,17 @@ struct ToolExecutor {
     /// Builds the action fingerprint for cacheable tools. Returns nil when the
     /// tool's inputs cannot be fully identified — no fingerprint, no caching.
     private func fingerprint(for call: ParsedToolCall, tool: any AgentTool) -> ActionFingerprint? {
+        let inputHashes = tool.cacheInputHashes(for: call, in: context)
+        if tool.cachePolicy == .contentAddressed && inputHashes.isEmpty {
+            return nil
+        }
         let workspaceHash = ContentDigest.sha256Hex(context.workspace.root.path)
         return ActionFingerprint(
             toolID: tool.name,
             toolVersion: tool.cacheVersion,
             canonicalArgumentsHash: ContentDigest.sha256Hex(call.argumentsJSON),
             workspaceSnapshotHash: workspaceHash,
-            inputContentHashes: tool.cacheInputHashes(for: call, in: context))
+            inputContentHashes: inputHashes)
     }
 
     // MARK: Classification

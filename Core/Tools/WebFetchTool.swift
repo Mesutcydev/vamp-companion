@@ -27,23 +27,43 @@ enum WebFetchPolicy {
         guard scheme == "http" || scheme == "https" else {
             throw WebFetchError.invalidURL(trimmed)
         }
-        if let host = url.host, isBlockedHost(host) {
+        guard url.user == nil, url.password == nil else {
+            throw WebFetchError.invalidURL(trimmed)
+        }
+        guard let host = url.host, !host.isEmpty else {
+            throw WebFetchError.invalidURL(trimmed)
+        }
+        if isBlockedHost(host) {
             throw WebFetchError.blockedHost(host)
         }
         return url
     }
 
     static func isBlockedHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
+        var lower = host.lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if lower == "localhost" || lower.hasSuffix(".localhost") || lower == "metadata.google.internal" {
+        while lower.hasSuffix(".") { lower.removeLast() }
+        if lower.isEmpty { return true }
+        if lower == "localhost"
+            || lower.hasSuffix(".localhost")
+            || lower.hasSuffix(".local")
+            || lower.hasSuffix(".internal")
+            || lower == "metadata.google.internal" {
             return true
+        }
+        // Strip IPv6 scope/zone identifiers (`fe80::1%en0` or `%25en0`) so
+        // link-local addresses cannot bypass `inet_pton(AF_INET6, ...)`.
+        let bareIPv6: String
+        if let pct = lower.firstIndex(of: "%") {
+            bareIPv6 = String(lower[..<pct])
+        } else {
+            bareIPv6 = lower
         }
         // Numeric hosts reach loopback without ever looking like an IP to a
         // string check: 2130706433, 0x7f000001, 127.1, 0177.0.0.1. Canonicalize
         // every common encoding before deciding.
         if let ipv4 = parseIPv4(lower), isBlockedIPv4(ipv4) { return true }
-        if let ipv6 = ipv6Bytes(lower), isBlockedIPv6(ipv6) { return true }
+        if let ipv6 = ipv6Bytes(bareIPv6), isBlockedIPv6(ipv6) { return true }
         return false
     }
 
@@ -114,8 +134,14 @@ enum WebFetchPolicy {
         guard bytes.count == 16 else { return false }
         if bytes.allSatisfy({ $0 == 0 }) { return true }               // ::
         if bytes[0..<15].allSatisfy({ $0 == 0 }), bytes[15] == 1 { return true } // ::1
-        if bytes[0] == 0xFE, bytes[1] & 0xC0 == 0x80 { return true }   // fe80::/10
-        if bytes[0] & 0xFE == 0xFC { return true }                      // fc00::/7
+        if bytes[0] == 0xFE, bytes[1] & 0xC0 == 0x80 { return true }   // fe80::/10 link-local
+        if bytes[0] == 0xFE, bytes[1] & 0xC0 == 0xC0 { return true }   // fec0::/10 deprecated site-local
+        if bytes[0] & 0xFE == 0xFC { return true }                      // fc00::/7 ULA
+        if bytes[0] == 0xFF { return true }                             // ff00::/8 multicast
+        if bytes[0] == 0x20, bytes[1] == 0x02 { return true }           // 2002::/16 6to4
+        if bytes[0] == 0x20, bytes[1] == 0x01, bytes[2] == 0x00, bytes[3] == 0x00 { return true } // Teredo
+        if bytes[0] == 0x00, bytes[1] == 0x64, bytes[2] == 0xFF, bytes[3] == 0x9B { return true } // NAT64
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return true }        // ::/96 IPv4-compatible
         if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16)
                 | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
@@ -260,7 +286,10 @@ final class WebFetchRedirectGuard: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url, let host = url.host,
+        guard let url = request.url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host,
               !WebFetchPolicy.isBlockedHost(host),
               WebFetchPolicy.blockedResolvedAddress(for: host) == nil
         else {

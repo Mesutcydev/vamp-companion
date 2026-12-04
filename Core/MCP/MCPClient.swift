@@ -243,12 +243,13 @@ actor MCPConnection: MCPTransport {
             Task { await self?.markDead() }
         }
 
-        // Reader loop: one JSON-RPC message per line.
+        // Reader loop: one JSON-RPC message per line. Keep blocking read(2) off
+        // Swift's cooperative pool so connected stdio MCP servers never starve tasks.
         let reader = output.fileHandleForReading
         Task { [weak self] in
             var buffer = Data()
             while let self, await self.isAlive {
-                let chunk = reader.availableData
+                let chunk = await offCooperativePool { reader.availableData }
                 if chunk.isEmpty {
                     // EOF: the server exited.
                     await self.markDead()

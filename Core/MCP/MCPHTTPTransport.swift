@@ -246,17 +246,22 @@ actor MCPHTTPConnection: MCPTransport {
             throw HTTPError.transport("HTTP \(http.statusCode)")
         }
 
+        let maxResponseBytes = 16 * 1024 * 1024
         let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
         if contentType.contains("text/event-stream") {
             let parser = SSEFrameParser()
-            // URLSession.AsyncBytes yields one UInt8 per iteration; batch into
-            // the SSE parser in 4 KiB slices to keep framing incremental.
             var pending: [UInt8] = []
             pending.reserveCapacity(4096)
+            var totalBytes = 0
             for try await byte in bytes {
                 if Task.isCancelled { throw HTTPError.transport("cancelled") }
+                totalBytes += 1
+                if totalBytes > maxResponseBytes {
+                    throw HTTPError.transport("SSE response exceeded 16 MiB limit")
+                }
                 pending.append(byte)
-                if pending.count >= 4096 {
+                // Flush on newline so sub-4KiB JSON-RPC frames over persistent SSE return immediately.
+                if byte == 0x0A || pending.count >= 4096 {
                     if let match = try drain(parser: parser, chunk: Data(pending), awaitingID: id) {
                         return match
                     }
@@ -271,10 +276,13 @@ actor MCPHTTPConnection: MCPTransport {
             throw HTTPError.timedOut(method: method)
         }
 
-        // Plain JSON body: collect fully.
+        // Plain JSON body: collect with 16 MiB cap.
         var body = Data()
         for try await byte in bytes {
             if Task.isCancelled { throw HTTPError.transport("cancelled") }
+            if body.count >= maxResponseBytes {
+                throw HTTPError.transport("JSON response exceeded 16 MiB limit")
+            }
             body.append(byte)
         }
         guard let json = try? LFJSONValue.decode(body), let object = json.objectValue else {

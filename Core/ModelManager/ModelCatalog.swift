@@ -568,12 +568,34 @@ enum ModelCatalog {
         return dir.appendingPathComponent("UserModels.json")
     }
 
+    private static let userModelsLock = NSLock()
+    private struct UserModelsCache {
+        var path: String
+        var mtime: Date?
+        var models: [CatalogModel]
+    }
+    nonisolated(unsafe) private static var userModelsCache: UserModelsCache?
+
     static func loadUserModels() -> [CatalogModel] {
-        guard let data = try? Data(contentsOf: userCatalogURL) else { return [] }
+        let url = userCatalogURL
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        if let cached = userModelsLock.withLock({ userModelsCache }),
+           cached.path == url.path,
+           cached.mtime == mtime {
+            return cached.models
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            userModelsLock.withLock { userModelsCache = UserModelsCache(path: url.path, mtime: nil, models: []) }
+            return []
+        }
         do {
             let models = try JSONDecoder().decode([CatalogModel].self, from: data)
             let repaired = models.map(repairUserModel)
-            if repaired != models { saveUserModels(repaired) }
+            if repaired != models {
+                saveUserModels(repaired)
+            } else {
+                userModelsLock.withLock { userModelsCache = UserModelsCache(path: url.path, mtime: mtime, models: repaired) }
+            }
             return repaired
         } catch {
             Log.app.error("User model catalog failed to decode: \(String(describing: error), privacy: .public)")
@@ -611,7 +633,10 @@ enum ModelCatalog {
 
     static func saveUserModels(_ models: [CatalogModel]) {
         guard let data = try? JSONEncoder().encode(models) else { return }
-        try? data.write(to: userCatalogURL, options: .atomic)
+        let url = userCatalogURL
+        try? data.write(to: url, options: .atomic)
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
+        userModelsLock.withLock { userModelsCache = UserModelsCache(path: url.path, mtime: mtime, models: models) }
     }
 
     static var all: [CatalogModel] {

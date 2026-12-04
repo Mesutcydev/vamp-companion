@@ -6,6 +6,7 @@ import SwiftUI
 /// plain-text log for bug reports. See docs/DIAGNOSTICS-SPEC.md.
 struct DiagnosticsPanelView: View {
     @ObservedObject private var center = DiagnosticsCenter.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var categoryFilter: DiagnosticsCenter.Breadcrumb.Category?
     /// Called when the user closes the side panel (there is no other way out).
     var onClose: (() -> Void)?
@@ -21,7 +22,13 @@ struct DiagnosticsPanelView: View {
             timeline
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.ultraThinMaterial)
+        .background {
+            if reduceTransparency {
+                CompanionBrand.canvas
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+            }
+        }
     }
 
     // MARK: Header
@@ -42,7 +49,7 @@ struct DiagnosticsPanelView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Theme.danger, in: Capsule())
+                    .background(CompanionBrand.accent, in: Capsule())
                     .help("\(center.problemCount) warnings or errors recorded")
             }
             Spacer()
@@ -64,7 +71,13 @@ struct DiagnosticsPanelView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.thinMaterial)
+        .background {
+            if reduceTransparency {
+                CompanionBrand.surface
+            } else {
+                Rectangle().fill(.thinMaterial)
+            }
+        }
     }
 
     // MARK: System snapshot

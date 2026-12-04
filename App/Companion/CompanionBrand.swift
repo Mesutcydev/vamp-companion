@@ -14,14 +14,16 @@ enum CompanionBrand {
     static var thumb: Color { .dynamic(light: 0xFFFFFF, dark: 0x5A5A5A, oled: 0x4A4A4A) }
     static var stroke: Color { .dynamic(light: 0xD8D8DD, dark: 0x3B3B3B, oled: 0x343434) }
     static let ink = Color.dynamic(light: 0x1C1C1E, dark: 0xF2F2F2, oled: 0xF2F2F2)
-    static let secondary = Color.dynamic(light: 0x6C6C70, dark: 0xAEAEAE, oled: 0xAEAEAE)
-    static let tertiary = Color.dynamic(light: 0x8A8A8E, dark: 0x8E8E8E, oled: 0x8E8E8E)
+    static let secondary = Color.dynamic(light: 0x5C5C60, dark: 0xAEAEAE, oled: 0xAEAEAE)
+    static let tertiary = Color.dynamic(light: 0x636366, dark: 0x8E8E8E, oled: 0x8E8E8E)
     static let accent = Color.fixed(0xBD2939)
     static let accentInk = Color.dynamic(light: 0xAD2030, dark: 0xF0808D, oled: 0xF0808D)
-    static let green = Color.dynamic(light: 0x248A3D, dark: 0x30D158, oled: 0x30D158)
+    static let green = Color.dynamic(light: 0x1B7A34, dark: 0x30D158, oled: 0x30D158)
+    static let amber = Color.dynamic(light: 0x9A5B00, dark: 0xFFB340, oled: 0xFFB340)
     static var accentWash: Color { control }
     static let radius: CGFloat = 14
     static let pageInset: CGFloat = 24
+    static let maxContentWidth: CGFloat = 740
 
     static func display(_ size: CGFloat) -> Font { .custom("BarlowCondensed-Bold", size: size) }
     static func wordmark(_ size: CGFloat) -> Font { .custom("BarlowCondensed-Black", size: size) }
@@ -101,25 +103,35 @@ struct CompanionPageHeading: View {
     }
 }
 
-/// A status dot that radiates a slow ring while the thing it describes is
-/// alive, matching the iPhone app. Stops under Reduce Motion.
+/// A status dot that stays completely still in steady states (0% idle CPU)
+/// and radiates a calibrated ring only during active transient work when the
+/// window is key and Reduce Motion is off.
 struct CompanionLivePulse: View {
     let color: Color
     var active = true
+    var pulse = false
     var fast = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
-        let animates = active && !reduceMotion
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !animates)) { context in
-            let period = fast ? 1.4 : 2.6
-            let phase = animates ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period : 1
-            Circle().fill(color).frame(width: 7, height: 7)
-                .background {
-                    Circle().stroke(color, lineWidth: 1.2)
-                        .scaleEffect(1 + phase * 1.6)
-                        .opacity(animates ? (1 - phase) * 0.7 : 0)
+        let animates = active && pulse && !reduceMotion && controlActiveState == .key
+        Group {
+            if animates {
+                TimelineView(.animation(minimumInterval: 1 / 20)) { context in
+                    let period = fast ? 1.4 : 2.6
+                    let phase = context.date.timeIntervalSinceReferenceDate
+                        .truncatingRemainder(dividingBy: period) / period
+                    Circle().fill(color).frame(width: 7, height: 7)
+                        .background {
+                            Circle().stroke(color, lineWidth: 1.2)
+                                .scaleEffect(1 + phase * 1.6)
+                                .opacity((1 - phase) * 0.7)
+                        }
                 }
+            } else {
+                Circle().fill(color).frame(width: 7, height: 7)
+            }
         }
         .frame(width: 14, height: 14)
         .accessibilityHidden(true)
@@ -130,19 +142,29 @@ struct CompanionStatusPill: View {
     let title: LocalizedStringResource
     let isReady: Bool
     var isConnecting = false
+    var action: (() -> Void)? = nil
 
     private var color: Color {
-        isReady ? CompanionBrand.green : isConnecting ? Color.orange : CompanionBrand.secondary
+        isReady ? CompanionBrand.green : isConnecting ? CompanionBrand.amber : CompanionBrand.secondary
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            CompanionLivePulse(color: color, active: isReady || isConnecting, fast: isConnecting)
+        let label = HStack(spacing: 6) {
+            CompanionLivePulse(color: color, active: isReady || isConnecting, pulse: isConnecting, fast: isConnecting)
             Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(color)
         }
         .padding(.horizontal, 10).frame(height: 28)
         .companionToolbarTrack()
-        .accessibilityElement(children: .combine)
+        .contentShape(Capsule())
+
+        if let action {
+            Button(action: action) { label }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Opens Devices pairing and status")
+        } else {
+            label.accessibilityElement(children: .combine)
+        }
     }
 }
 
@@ -210,13 +232,15 @@ struct CompanionSegments<Value: Hashable>: View {
     let segments: [CompanionSegment<Value>]
     var inToolbar = false
     @Namespace private var thumb
+    @State private var hovered: Value?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(segments) { segment in
                 let selected = segment.value == selection
-                Button { selection = segment.value } label: {
+                let isHovered = hovered == segment.value && !selected
+                let button = Button { selection = segment.value } label: {
                     HStack(spacing: 6) {
                         if let symbol = segment.symbol {
                             Image(systemName: symbol).font(.system(size: 12, weight: .medium))
@@ -224,25 +248,32 @@ struct CompanionSegments<Value: Hashable>: View {
                         Text(segment.title)
                     }
                     .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? CompanionBrand.ink : CompanionBrand.secondary)
+                    .foregroundStyle(selected || isHovered ? CompanionBrand.ink : CompanionBrand.secondary)
                     .padding(.horizontal, 14).frame(height: 26)
                     .background {
                         if selected {
                             Capsule().fill(CompanionBrand.thumb)
                                 .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
                                 .matchedGeometryEffect(id: "thumb", in: thumb)
+                        } else if isHovered {
+                            Capsule().fill(CompanionBrand.ink.opacity(0.06))
                         }
                     }
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .onHover { over in hovered = over ? segment.value : (hovered == segment.value ? nil : hovered) }
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier(segment.identifier ?? "")
+                if let identifier = segment.identifier {
+                    button.accessibilityIdentifier(identifier)
+                } else {
+                    button
+                }
             }
         }
         .padding(2)
         .modifier(CompanionSegmentTrack(inToolbar: inToolbar))
-        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: selection)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88), value: selection)
     }
 }
 
@@ -256,18 +287,51 @@ private struct CompanionSegmentTrack: ViewModifier {
 
 struct CompanionArcadeButtonStyle: ButtonStyle {
     var primary = false
+    var destructive = false
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        CompanionArcadeButtonBody(
+            configuration: configuration,
+            primary: primary,
+            destructive: destructive,
+            isEnabled: isEnabled,
+            reduceMotion: reduceMotion)
+    }
+}
+
+private struct CompanionArcadeButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    let primary: Bool
+    let destructive: Bool
+    let isEnabled: Bool
+    let reduceMotion: Bool
+    @State private var hovered = false
+
+    private var fillColor: Color {
+        if primary { return CompanionBrand.accent }
+        if destructive { return CompanionBrand.accent.opacity(hovered ? 0.2 : 0.12) }
+        return hovered ? CompanionBrand.stroke.opacity(0.65) : CompanionBrand.control
+    }
+
+    private var labelColor: Color {
+        if primary { return Color.white }
+        if destructive { return CompanionBrand.accentInk }
+        return CompanionBrand.ink
+    }
+
+    var body: some View {
         configuration.label
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(primary ? Color.white : CompanionBrand.ink)
+            .foregroundStyle(labelColor)
             .padding(.horizontal, 14).frame(minHeight: 30)
-            .background(primary ? CompanionBrand.accent : CompanionBrand.control, in: Capsule())
+            .background(fillColor, in: Capsule())
             .contentShape(Capsule())
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.4)
-            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.4)
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .spring(response: 0.16, dampingFraction: 0.86), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
     }
 }

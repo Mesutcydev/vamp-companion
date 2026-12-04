@@ -32,6 +32,7 @@ final class CompanionNavigation {
         ? ProcessInfo.processInfo.environment["VAMP_COMPANION_TEST_DESTINATION"].flatMap(CompanionDestination.init(rawValue:)) ?? .models
         : .models
     var showsProviders = false
+    var showsDiagnostics = false
 }
 
 extension Notification.Name {
@@ -139,6 +140,15 @@ private struct CompanionCommands: Commands {
                 .keyboardShortcut("1", modifiers: .command)
             Button("Devices") { show(.devices) }
                 .keyboardShortcut("2", modifiers: .command)
+            Button("Settings") { show(.settings) }
+                .keyboardShortcut("3", modifiers: .command)
+            Divider()
+            Button("Diagnostics…") {
+                openWindow(id: "companion")
+                navigation.showsDiagnostics = true
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            .keyboardShortcut("d", modifiers: [.command, .option])
         }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { show(.settings) }
@@ -169,6 +179,21 @@ private struct CompanionMenu: View {
         }
         if appState.sessions.isRunning { Text("Assistant is working") }
         Divider()
+        if let url = appState.remoteTLSPairingURL ?? appState.remotePairingURL {
+            Button("Copy Pairing Link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url, forType: .string)
+            }
+        }
+        Button(appState.settings.remoteSessionEnabled ? "Pause iPhone Access" : "Enable iPhone Access") {
+            appState.settings.remoteSessionEnabled.toggle()
+        }
+        if let id = appState.activeModelID {
+            Button("Unload Active Model") {
+                Task { _ = await appState.unloadRemoteModel(modelID: id) }
+            }
+        }
+        Divider()
         ForEach(CompanionDestination.allCases) { destination in
             Button {
                 navigation.destination = destination
@@ -177,6 +202,11 @@ private struct CompanionMenu: View {
             } label: {
                 Label { Text(destination.title) } icon: { Image(systemName: destination.symbol) }
             }
+        }
+        Button("Diagnostics…") {
+            openWindow(id: "companion")
+            navigation.showsDiagnostics = true
+            NSApp.activate(ignoringOtherApps: true)
         }
         Divider()
         CheckForUpdatesButton()

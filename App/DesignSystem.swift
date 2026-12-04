@@ -297,13 +297,7 @@ extension View {
     /// code and console bodies — darker than the card it sits in, so it still
     /// reads as a recess rather than as a second card.
     func instrumentRecess(radius: CGFloat = 6) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return self
-            .background {
-                shape.fill(.ultraThinMaterial)
-                shape.fill(Color.black.opacity(0.18))
-            }
-            .overlay(shape.strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75))
+        modifier(InstrumentRecessModifier(radius: radius))
     }
 
     /// Dark inserted control surface (selected capsules, primary actions).
@@ -321,6 +315,27 @@ extension View {
                 .frame(width: 0.75)
                 .padding(.vertical, 8)
         }
+    }
+}
+
+private struct InstrumentRecessModifier: ViewModifier {
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background {
+                if reduceTransparency {
+                    shape.fill(CompanionBrand.inset)
+                } else {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(Color.black.opacity(0.18))
+                }
+            }
+            .overlay(shape.strokeBorder(
+                reduceTransparency ? CompanionBrand.stroke : Color.white.opacity(0.07),
+                lineWidth: 0.75))
     }
 }
 

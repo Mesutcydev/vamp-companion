@@ -38,14 +38,18 @@ final class RemoteSharingStore {
 
     func files() throws -> [RemoteSharedFile] {
         try ensureDirectory()
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let rootReal = directoryURL.resolvingSymlinksInPath().standardizedFileURL
         return try fileManager.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         )
         .compactMap { url -> RemoteSharedFile? in
-            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { return nil }
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true,
+                  url.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent() == rootReal else { return nil }
             return RemoteSharedFile(
                 name: url.lastPathComponent,
                 size: values.fileSize ?? 0,
@@ -72,11 +76,14 @@ final class RemoteSharingStore {
         try ensureDirectory()
         let safeName = Self.sanitizeFileName(name)
         guard safeName == name else { throw RemoteSharingError.invalidFileName }
+        let rootReal = directoryURL.resolvingSymlinksInPath().standardizedFileURL
         let url = directoryURL.appendingPathComponent(safeName, isDirectory: false).standardizedFileURL
         guard url.deletingLastPathComponent() == directoryURL.standardizedFileURL,
               fileManager.fileExists(atPath: url.path) else { throw RemoteSharingError.fileNotFound }
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
-        guard values.isRegularFile == true,
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+        guard values.isSymbolicLink != true,
+              values.isRegularFile == true,
+              url.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent() == rootReal,
               let size = values.fileSize,
               size <= RemoteSessionHost.maxRemoteFileBytes else { throw RemoteSharingError.invalidFile }
         let payload = try Data(contentsOf: url, options: [.mappedIfSafe])

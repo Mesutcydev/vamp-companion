@@ -68,8 +68,12 @@ struct ModelManagerView: View {
                 .accessibilityLabel("Model library filter")
 
             if libraryFilter == "Connected models" {
-                ModelPickerPopover()
-                    .frame(height: 520)
+                if embedded {
+                    CompanionConnectedModelsView(query: searchText)
+                } else {
+                    ModelPickerPopover()
+                        .frame(height: 520)
+                }
             } else if embedded {
                 LocalModelsSection(query: searchText, installedOnly: libraryFilter == "Downloaded",
                                    importing: importInProgress,
@@ -95,6 +99,178 @@ struct ModelManagerView: View {
         .onAppear { appState.modelStore.rescanFromDisk() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             appState.modelStore.rescanFromDisk()
+        }
+    }
+
+    /// Native Companion connected-models list for the embedded Models tab.
+    /// Replaces embedding `ModelPickerPopover` (which nested scroll views and
+    /// called `@Environment(\.dismiss)`, closing the main Companion window).
+    private struct CompanionConnectedModelsView: View {
+        @EnvironmentObject private var appState: AppState
+        let query: String
+
+        private var trimmedQuery: String {
+            query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        private var codexModels: [CodexModelProfile] {
+            guard !CompanionDistribution.isAppStore,
+                  appState.codexAccount.isSignedIn else { return [] }
+            let all = appState.codexAccount.models
+            guard !trimmedQuery.isEmpty else { return all }
+            return all.filter {
+                $0.displayName.lowercased().contains(trimmedQuery)
+                    || $0.id.lowercased().contains(trimmedQuery)
+                    || "chatgpt".contains(trimmedQuery)
+                    || "openai".contains(trimmedQuery)
+            }
+        }
+
+        private var remoteEndpoints: [RemoteEndpoint] {
+            let prefs = AppPreferencesStore.shared.current
+            var endpoints: [RemoteEndpoint] = []
+            for profile in prefs.remoteModelProfiles.values {
+                if profile.provider == .custom {
+                    let hasKey = profile.providerKey.map { APIKeyStore.shared.hasKey(forProviderID: $0) }
+                        ?? APIKeyStore.shared.hasKey(for: .custom)
+                    let base = profile.baseURL ?? prefs.customBaseURL
+                    guard hasKey || (base != nil && !(base ?? "").isEmpty) else { continue }
+                } else {
+                    guard APIKeyStore.shared.hasKey(for: profile.provider) else { continue }
+                }
+                let ep = RemoteEndpoint(
+                    provider: profile.provider,
+                    model: profile.model,
+                    providerID: profile.providerKey,
+                    displayName: profile.providerDisplayName,
+                    baseURL: profile.baseURL.flatMap(URL.init(string:)),
+                    apiProtocol: profile.apiProtocol)
+                endpoints.append(ep)
+            }
+            let sorted = endpoints.sorted {
+                if $0.effectiveDisplayName != $1.effectiveDisplayName {
+                    return $0.effectiveDisplayName.localizedCaseInsensitiveCompare($1.effectiveDisplayName) == .orderedAscending
+                }
+                return $0.model.localizedCaseInsensitiveCompare($1.model) == .orderedAscending
+            }
+            guard !trimmedQuery.isEmpty else { return sorted }
+            return sorted.filter {
+                $0.model.lowercased().contains(trimmedQuery)
+                    || $0.effectiveDisplayName.lowercased().contains(trimmedQuery)
+            }
+        }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Connected providers")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(CompanionBrand.secondary)
+                    Spacer()
+                    Button("Manage Providers…") {
+                        NotificationCenter.default.post(name: .openProviderSettings, object: nil)
+                    }
+                    .buttonStyle(CompanionArcadeButtonStyle())
+                }
+
+                if codexModels.isEmpty && remoteEndpoints.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(trimmedQuery.isEmpty ? "No connected providers yet" : "No connected models match \"\(query)\"")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(CompanionBrand.ink)
+                        Text(trimmedQuery.isEmpty
+                             ? "Connect OpenAI, Anthropic, Google Gemini, OpenRouter, or a custom endpoint to use cloud models from Vamp Assistant on iPhone and iPad."
+                             : "Try a different search term or add a model in Manage Providers.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(CompanionBrand.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if trimmedQuery.isEmpty {
+                            Button("Connect a Provider…") {
+                                NotificationCenter.default.post(name: .openProviderSettings, object: nil)
+                            }
+                            .buttonStyle(CompanionArcadeButtonStyle(primary: true))
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .companionCard()
+                } else {
+                    if !codexModels.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("ChatGPT Account")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(CompanionBrand.secondary)
+                            VStack(spacing: 6) {
+                                ForEach(codexModels) { model in
+                                    let isActive = appState.activeModelID == "codex:\(model.id)"
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(model.displayName)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(CompanionBrand.ink)
+                                            Text(model.id)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(CompanionBrand.tertiary)
+                                        }
+                                        Spacer()
+                                        if isActive {
+                                            Label("Active", systemImage: "checkmark.circle.fill")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(CompanionBrand.green)
+                                        } else {
+                                            Button("Use") {
+                                                Task { _ = await appState.activateCodex(model: model) }
+                                            }
+                                            .buttonStyle(CompanionArcadeButtonStyle())
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .companionCard()
+                                }
+                            }
+                        }
+                    }
+
+                    if !remoteEndpoints.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("API Providers")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(CompanionBrand.secondary)
+                            VStack(spacing: 6) {
+                                ForEach(Array(remoteEndpoints.enumerated()), id: \.offset) { _, endpoint in
+                                    let isActive = appState.activeModelID == endpoint.model
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(endpoint.model)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(CompanionBrand.ink)
+                                                .lineLimit(1)
+                                            Text(endpoint.effectiveDisplayName)
+                                                .font(.caption)
+                                                .foregroundStyle(CompanionBrand.secondary)
+                                        }
+                                        Spacer()
+                                        if isActive {
+                                            Label("Active", systemImage: "checkmark.circle.fill")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(CompanionBrand.green)
+                                        } else {
+                                            Button("Use") {
+                                                Task { _ = await appState.activateRemote(endpoint: endpoint) }
+                                            }
+                                            .buttonStyle(CompanionArcadeButtonStyle())
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .companionCard()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

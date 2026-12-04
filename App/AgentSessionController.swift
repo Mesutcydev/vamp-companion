@@ -1007,6 +1007,18 @@ final class AgentSessionController: ObservableObject {
 
     private func handleCodex(_ message: CodexServerMessage, runID token: UUID) {
         guard token == runID, isRunning else { return }
+        if let params = message.params?.objectValue {
+            if let incomingThread = params["threadId"]?.stringValue ?? params["thread"]?.objectValue?["id"]?.stringValue,
+               let expectedThread = codexThreadID,
+               incomingThread != expectedThread {
+                return
+            }
+            if let incomingTurn = params["turnId"]?.stringValue ?? params["turn"]?.objectValue?["id"]?.stringValue,
+               let expectedTurn = codexTurnID,
+               incomingTurn != expectedTurn {
+                return
+            }
+        }
         if message.isServerRequest {
             handleCodexRequest(message)
             return
@@ -1751,14 +1763,15 @@ final class AgentSessionController: ObservableObject {
             return
         }
         self.loop = nil
-        runID = UUID()
         await loop.cancel()
-        // Bounded wait: the loop yields .finished and closes the stream on
-        // cancellation; if that ever fails, the event task is force-cancelled.
+        // Bounded wait BEFORE rotating runID so the loop's .finished event or
+        // streamEnded(runID:) can clear `isRunning` immediately instead of
+        // stalling the full 5-second deadline on every model/workspace switch.
         let deadline = Date().addingTimeInterval(5)
         while isRunning && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(20))
         }
+        runID = UUID()
         eventTask?.cancel()
         eventTask = nil
         clearPending()
@@ -1909,10 +1922,15 @@ final class AgentSessionController: ObservableObject {
         // Reasoning indicator instead of the model's raw noise.
         let (visible, reasoning) = StreamDisplayFilter.display(raw: rawStreamingText)
         streamingText = visible
-        isReasoningVisible = reasoning
-        liveReasoningText = settings.showReasoning
-            ? StreamDisplayFilter.reasoningText(raw: rawStreamingText)
-            : ""
+        if !codexReasoningText.isEmpty {
+            isReasoningVisible = settings.showReasoning
+            liveReasoningText = settings.showReasoning ? codexReasoningText : ""
+        } else {
+            isReasoningVisible = reasoning
+            liveReasoningText = settings.showReasoning
+                ? StreamDisplayFilter.reasoningText(raw: rawStreamingText)
+                : ""
+        }
     }
 
     /// Drops buffered deltas without publishing (run cleanup paths only).
@@ -2056,7 +2074,7 @@ final class AgentSessionController: ObservableObject {
     func runGitCommand(_ command: String) {
         guard let workspace = workspaceURL else { return }
         gitOutput = "…running \(command)…"
-        Task { [weak self] in
+        Task.detached(priority: .userInitiated) { [weak self] in
             let result = try? ShellRunner.run(
                 command: command,
                 workingDirectory: workspace,

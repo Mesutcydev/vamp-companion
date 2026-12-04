@@ -123,15 +123,22 @@ enum RemoteWorkspaceCatalog {
         }
         let folder = parent.appendingPathComponent(name, isDirectory: true)
         if fileManager.fileExists(atPath: folder.path) {
+            let resolved = folder.standardizedFileURL.resolvingSymlinksInPath()
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+            guard fileManager.fileExists(atPath: resolved.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else {
                 throw CatalogError.invalidName
             }
-            return folder.standardizedFileURL
+            guard isAllowed(resolved, home: home, knownPaths: knownPaths) else {
+                throw CatalogError.outsideHome
+            }
+            guard !isSensitive(resolved, home: home) else {
+                throw CatalogError.sensitiveFolder
+            }
+            return resolved
         }
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: false)
-        return folder.standardizedFileURL
+        return folder.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     private static func isAllowed(_ url: URL, home: URL, knownPaths: [String]) -> Bool {
@@ -151,19 +158,24 @@ enum RemoteWorkspaceCatalog {
     /// never open, even when they already appear in session history.
     /// iCloud Desktop/Documents live under Library; those project roots stay
     /// allowed so Remote can create `Documents/BeetCode`.
-    private static let sensitiveHomeNames = [".ssh", ".gnupg", ".Trash"]
+    private static let sensitiveHomeNames = [
+        ".ssh", ".gnupg", ".Trash", ".aws", ".kube", ".docker", ".azure",
+        ".config", ".claude", ".codex", ".vamp-companion", ".beetcode",
+        ".password-store", ".npmrc", ".netrc",
+    ]
 
     static func isSensitive(_ url: URL, home: URL) -> Bool {
         let unresolved = url.standardizedFileURL
         let real = url.resolvingSymlinksInPath().standardizedFileURL
         let homeReal = home.resolvingSymlinksInPath().standardizedFileURL
-        if unresolved.path == home.standardizedFileURL.path || real.path == homeReal.path {
+        if unresolved.path.lowercased() == home.standardizedFileURL.path.lowercased()
+            || real.path.lowercased() == homeReal.path.lowercased() {
             return true
         }
         if isUserProjectRoot(unresolved, home: home) || isUserProjectRoot(real, home: home) {
             return false
         }
-        if isBeetCodeSupport(unresolved, home: home) || isBeetCodeSupport(real, home: home) {
+        if isBotComputerWorkspace(unresolved, home: home) || isBotComputerWorkspace(real, home: home) {
             return false
         }
         for name in sensitiveHomeNames {
@@ -210,8 +222,8 @@ enum RemoteWorkspaceCatalog {
     }
 
     private static func isSameOrInside(_ url: URL, parent: URL) -> Bool {
-        let real = url.resolvingSymlinksInPath().standardizedFileURL.path
-        var parentPath = parent.resolvingSymlinksInPath().standardizedFileURL.path
+        let real = url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+        var parentPath = parent.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
         if parentPath.hasSuffix("/") { parentPath.removeLast() }
         return real == parentPath || real.hasPrefix(parentPath + "/")
     }

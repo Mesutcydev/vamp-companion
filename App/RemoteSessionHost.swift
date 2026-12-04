@@ -205,6 +205,8 @@ final class RemoteSessionHost {
     var applyModelHandler: ((String, String?) async -> String?)?
     var configureRunHandler: ((RemoteRunOptions) -> Void)?
     private var server: LocalAPIServer?
+    private var tlsServer: LocalTLSServer?
+    private var tlsIdentity: RemoteTLSIdentity?
     private let macControlApplicationRegistry = RemoteControlApplicationRegistry()
     private var tokens: [String: Date] = [:]
     private let streamRegistry = RemoteStreamRegistry()
@@ -232,6 +234,8 @@ final class RemoteSessionHost {
     private var pairFailuresByAddress: [String: PairFailureWindow] = [:]
     private var remoteUnlockAttemptLimiter = RemoteUnlockAttemptLimiter()
     private(set) var boundPort: Int?
+    private(set) var tlsPort: Int?
+    private(set) var tlsFingerprint: String?
     private(set) var pairingCode = RemoteSessionHost.makePairingCode()
     private(set) var pairingExpiresAt = Date().addingTimeInterval(RemoteSessionHost.pairingLifetime)
     private(set) var networkHost: String?
@@ -239,6 +243,10 @@ final class RemoteSessionHost {
     private var allowLANPeers = false
     private var connectionEndpoints: [RemoteNetworkEndpointDiscovery.Endpoint] = []
     private let hostID: UUID
+
+    var effectiveHostID: String {
+        tlsIdentity?.hostID ?? hostID.uuidString.lowercased()
+    }
 
     init(
         engine: any LLMEngine,
@@ -267,7 +275,24 @@ final class RemoteSessionHost {
     var isRunning: Bool { server != nil }
     var actualPort: Int? { boundPort }
 
+    /// Preferred pairing URL for Vamp Assistant iOS (0.10.65+): uses QR-pinned
+    /// TLS 1.3 with leaf fingerprint and host ID when active, falling back to HTTP.
     var pairingURL: String? {
+        tlsPairingURL ?? legacyPairingURL
+    }
+
+    /// QR-pinned TLS 1.3 pairing URL for Vamp Assistant iOS (`https://...?pair=...&fp=...&hid=...`).
+    var tlsPairingURL: String? {
+        guard let host = networkHost, let tlsPort, let tlsFingerprint, !tlsFingerprint.isEmpty else {
+            return nil
+        }
+        return "https://\(host):\(tlsPort)/?pair=\(pairingCode)&fp=\(tlsFingerprint)&hid=\(effectiveHostID)"
+    }
+
+    /// Compatible HTTP pairing URL (`http://...:9675/?pair=...`) required by shipping
+    /// Vamp Control iOS (4.0.2) and Vamp Stream iOS (1.0), which strip `fp=` and do not
+    /// pin self-signed TLS certificates yet.
+    var legacyPairingURL: String? {
         guard let port = actualPort, let host = networkHost else { return nil }
         return "http://\(host):\(port)/?pair=\(pairingCode)"
     }
@@ -286,6 +311,16 @@ final class RemoteSessionHost {
     }
 
     var localNetworkPairingURL: String? {
+        localNetworkTLSPairingURL ?? localNetworkLegacyPairingURL
+    }
+
+    var localNetworkTLSPairingURL: String? {
+        guard allowLANPeers, let tlsPort, let tlsFingerprint, !tlsFingerprint.isEmpty,
+              let endpoint = RemoteNetworkEndpointDiscovery.localNetworkEndpoint() else { return nil }
+        return "https://\(endpoint.host):\(tlsPort)/?pair=\(pairingCode)&fp=\(tlsFingerprint)&hid=\(effectiveHostID)"
+    }
+
+    var localNetworkLegacyPairingURL: String? {
         guard let address = localNetworkURL else { return nil }
         return "\(address)?pair=\(pairingCode)"
     }
@@ -298,7 +333,14 @@ final class RemoteSessionHost {
     func start(port: Int, allowLAN: Bool = false) async throws {
         startGeneration &+= 1
         let generation = startGeneration
-        let endpoints = RemoteNetworkEndpointDiscovery.connectionEndpoints(allowLAN: allowLAN)
+        // Resolve Tailscale CLI + interface addresses off @MainActor so a slow
+        // tailscale daemon never blocks UI interaction or incoming requests.
+        let endpoints = await Task.detached(priority: .utility) {
+            RemoteNetworkEndpointDiscovery.connectionEndpoints(allowLAN: allowLAN)
+        }.value
+        guard !Task.isCancelled, generation == startGeneration else {
+            throw CancellationError()
+        }
         let endpoint = endpoints.first
         if let server {
             if await server.isRunning {
@@ -312,12 +354,19 @@ final class RemoteSessionHost {
                     networkHost = endpoint.host
                     networkKind = endpoint.kind
                     connectionEndpoints = endpoints
+                    refreshPairingState()
                     return
                 }
                 await server.stop()
             }
             self.server = nil
             boundPort = nil
+        }
+        if let tlsServer {
+            await tlsServer.stop()
+            self.tlsServer = nil
+            tlsPort = nil
+            tlsFingerprint = nil
         }
 
         guard let endpoint else {
@@ -382,7 +431,64 @@ final class RemoteSessionHost {
         }
         server = nextServer
         boundPort = actualPort
+        await startTLSListener(httpPort: actualPort, allowLAN: allowLAN, resolver: resolver, generation: generation)
         refreshPairingState()
+    }
+
+    private func startTLSListener(
+        httpPort: Int,
+        allowLAN: Bool,
+        resolver: @escaping LocalAPIServer.RouteResolver,
+        generation: Int
+    ) async {
+        do {
+            let existingIdentity = tlsIdentity
+            let (identity, hostName): (RemoteTLSIdentity, String) = try await Task.detached(priority: .userInitiated) {
+                let id = try existingIdentity ?? RemoteTLSIdentity.loadOrCreate()
+                let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+                return (id, name.isEmpty ? "Vamp Companion" : name)
+            }.value
+            guard !Task.isCancelled, generation == startGeneration else { return }
+            tlsIdentity = identity
+            // Prefer httpPort + 1 inside the Companion port window (9675...9683) so
+            // port-windowed clients also recognize the TLS endpoint.
+            let preferredTLSPort = httpPort < 65_535 ? httpPort + 1 : 0
+            let bonjour: LocalTLSServer.BonjourConfig? = allowLAN ? .init(
+                serviceName: hostName,
+                txtRecord: [
+                    "v": "1",
+                    "hid": identity.hostID,
+                    "fp": identity.fingerprint,
+                    "http": "\(httpPort)",
+                    "name": hostName,
+                ]) : nil
+
+            let candidatePorts = preferredTLSPort > 0 ? [preferredTLSPort, 0] : [0]
+            for candidate in candidatePorts {
+                let attempt = LocalTLSServer()
+                do {
+                    try await attempt.start(
+                        .init(
+                            port: candidate,
+                            identity: identity,
+                            maxBodyBytes: Self.maxRemoteBodyBytes,
+                            bonjour: bonjour),
+                        routeResolver: resolver)
+                    guard !Task.isCancelled, generation == startGeneration else {
+                        await attempt.stop()
+                        return
+                    }
+                    tlsServer = attempt
+                    tlsPort = await attempt.actualPort
+                    tlsFingerprint = identity.fingerprint
+                    return
+                } catch {
+                    await attempt.stop()
+                }
+            }
+        } catch {
+            Log.app.warning("[tls] Could not start TLS 1.3 listener: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     func stop() async {
@@ -393,6 +499,10 @@ final class RemoteSessionHost {
         await server?.stop()
         server = nil
         boundPort = nil
+        await tlsServer?.stop()
+        tlsServer = nil
+        tlsPort = nil
+        tlsFingerprint = nil
         networkHost = nil
         networkKind = nil
         connectionEndpoints = []
@@ -400,10 +510,12 @@ final class RemoteSessionHost {
         remoteUnlockAttemptLimiter.removeAll()
     }
 
-    func rotatePairingCode() {
+    func rotatePairingCode(clearFailures: Bool = true) {
         pairingCode = Self.makePairingCode()
         pairingExpiresAt = Date().addingTimeInterval(Self.pairingLifetime)
-        pairFailuresByAddress.removeAll()
+        if clearFailures {
+            pairFailuresByAddress.removeAll()
+        }
     }
 
     /// Rotates an expired code even when nobody opens the pairing sheet. This
@@ -439,9 +551,15 @@ final class RemoteSessionHost {
             guard let self else { return false }
             self.pruneExpiredTokens()
             guard self.tokens[digest] != nil else { return false }
-            if isControl, !(self.macControlAllowedHandler?() ?? false) {
-                self.disableMacControl()
-                return false
+            if isControl {
+                if !(self.macControlAllowedHandler?() ?? false) {
+                    self.disableMacControl()
+                    return false
+                }
+                if ComputerPermission.sessionLocked {
+                    RemoteMacTerminal.close()
+                    return false
+                }
             }
             return true
         }
@@ -480,15 +598,21 @@ final class RemoteSessionHost {
             return pair(request)
         case ("GET", "/api/status"):
             guard authorized(request) else { return unauthorized() }
-            return .response(json([
-                "product": .string("Vamp Assistant"),
+            var statusCaps = CompanionDistribution.isAppStore
+                ? ["sessions", "sharing", "stream-revocation", "chat-images", "connection-routes"]
+                : ["sessions", "bots", "workspaces", "sharing", "stream-revocation", "chat-images", "connection-routes"]
+            if tlsPort != nil {
+                statusCaps.append("tls-pinning")
+                if allowLANPeers { statusCaps.append("bonjour") }
+            }
+            var statusPayload: [String: LFJSONValue] = [
+                "product": .string("Vamp Companion"),
                 "protocolVersion": .number(1),
                 "appVersion": .string(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"),
                 "appBuild": .string(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"),
-                "capabilities": .array((CompanionDistribution.isAppStore
-                    ? ["sessions", "sharing", "stream-revocation", "chat-images", "connection-routes"]
-                    : ["sessions", "bots", "workspaces", "sharing", "stream-revocation", "chat-images", "connection-routes"]).map(LFJSONValue.string)),
-                "hostID": .string(hostID.uuidString),
+                "capabilities": .array(statusCaps.map(LFJSONValue.string)),
+                "hostID": .string(effectiveHostID),
+                "tls": .bool(tlsPort != nil),
                 "connectionEndpoints": connectionEndpointsJSON,
                 "pairedClients": .number(Double(pairedClientCount)),
                 "networkKind": .string(RemoteNetworkEndpointDiscovery.isTailscale(request.remoteAddress)
@@ -501,7 +625,10 @@ final class RemoteSessionHost {
                 "phase": .string(sessions.currentPhase.rawValue),
                 "queuedTasks": .number(Double(taskQueueCount)),
                 "macControl": macControlStatusJSON(request: request),
-            ]))
+            ]
+            if let tlsPort { statusPayload["tlsPort"] = .number(Double(tlsPort)) }
+            if let tlsFingerprint { statusPayload["tlsFingerprint"] = .string(tlsFingerprint) }
+            return .response(json(statusPayload))
         case ("GET", "/api/sessions"):
             guard authorized(request) else { return unauthorized() }
             return .response(json(["sessions": .array(await sessionSummaries())]))
@@ -666,19 +793,30 @@ final class RemoteSessionHost {
                   let url = components.url else {
                 return .response(json(["error": .string("Enter an HTTP or HTTPS base URL without credentials or a query.")], status: 400))
             }
+            let lowerHost = host.lowercased()
+            let isLocalLoopback = lowerHost == "localhost" || lowerHost == "127.0.0.1"
+            if !isLocalLoopback {
+                guard scheme == "https", !WebFetchPolicy.isBlockedHost(host) else {
+                    return .response(json(["error": .string("Custom remote providers must use an HTTPS public host (or localhost for local servers).")], status: 400))
+                }
+            }
             var preferences = AppPreferencesStore.shared.current
-            if preferences.customBaseURL != url.absoluteString {
+            let urlChanged = preferences.customBaseURL != url.absoluteString
+            if urlChanged {
                 preferences.remoteModelProfiles = preferences.remoteModelProfiles.filter { _, profile in
                     profile.provider != .custom || profile.providerKey != nil
                 }
                 preferences.remoteModel.removeValue(forKey: LLMProvider.custom.rawValue)
+                // Never forward an existing .custom API key to a newly substituted host.
+                APIKeyStore.shared.deleteKey(for: .custom)
             }
             preferences.customBaseURL = url.absoluteString
             AppPreferencesStore.shared.save(preferences)
             guard AppPreferencesStore.shared.current.customBaseURL == url.absoluteString else {
                 return .response(json(["error": .string("The custom provider URL could not be saved on the Mac.")], status: 500))
             }
-            if let profiles = try? await RemoteLLMClient.fetchModelProfiles(
+            if !urlChanged || isLocalLoopback,
+               let profiles = try? await RemoteLLMClient.fetchModelProfiles(
                 provider: .custom, apiKey: APIKeyStore.shared.key(for: .custom)),
                !profiles.isEmpty {
                 AppPreferencesStore.shared.saveRemoteModelProfiles(profiles)
@@ -752,6 +890,16 @@ final class RemoteSessionHost {
         case ("GET", "/api/control/screen/stream"):
             guard authorized(request) else { return unauthorized() }
             return macControlScreenStream(request)
+        case ("POST", "/api/control/screen/keyframe"):
+            guard authorized(request) else { return unauthorized() }
+            guard macControlAllowedHandler?() ?? false else {
+                return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
+            }
+            guard !ComputerPermission.sessionLocked else {
+                return .response(json(["error": .string("The Mac is locked.")], status: 423))
+            }
+            RemoteMacScreenCapture.requestKeyframeAll()
+            return .response(json(["accepted": .bool(true)]))
         case ("POST", "/api/control/input"):
             guard authorized(request) else { return unauthorized() }
             return await macControlInput(request)
@@ -896,7 +1044,7 @@ final class RemoteSessionHost {
             cancelEventStreams(matching: digest)
             tokens.removeValue(forKey: digest)
             persistPairedClients()
-            return .response(json(["ok": .bool(true), "revoked": .bool(true)]))
+            return .response(json(["accepted": .bool(true), "ok": .bool(true), "revoked": .bool(true)]))
         default:
             guard authorized(request) else { return unauthorized() }
             if request.method == "GET", request.path.hasPrefix("/api/files/") {
@@ -998,6 +1146,15 @@ final class RemoteSessionHost {
             // bot's workspace and returns relative paths, so the host layout never crosses
             // the wire and a traversal is refused rather than served.
             case ("POST", "exec"):
+                let existing = try await botComputers.load().first(where: { $0.id == id })
+                if existing?.backend != .appleContainer {
+                    guard macControlAllowedHandler?() ?? false else {
+                        return macControlDenied("Host workspace shell execution requires Mac Control to be enabled.")
+                    }
+                    guard !ComputerPermission.sessionLocked else {
+                        return .response(json(["error": .string("The Mac is locked. Unlock it before running host commands.")], status: 423))
+                    }
+                }
                 let command = request.bodyJSON?.objectValue?["command"]?.stringValue ?? ""
                 let output = try await botComputers.exec(id: id, command: command)
                 return .response(json(["output": .string(output)]))
@@ -1141,7 +1298,7 @@ final class RemoteSessionHost {
         let accessibility = ComputerPermission.accessibilityGranted
         let locked = ComputerPermission.sessionLocked
         let unlockEnabled = remoteMacUnlockAllowedHandler?() ?? false
-        let secureUnlockPath = Self.isSecureRemoteUnlockPeer(request.remoteAddress)
+        let secureUnlockPath = Self.isSecureRemoteUnlockRequest(request)
         let unlockAvailable = enabled && unlockEnabled && accessibility && secureUnlockPath
         let ready = enabled && screen && accessibility && !locked
         let bounds = ComputerEvents.quartzDisplayUnion()
@@ -1205,7 +1362,7 @@ final class RemoteSessionHost {
             return "Grant Accessibility to Vamp Companion on the Mac."
         }
         if !securePath {
-            return "Remote Unlock requires the encrypted Tailscale connection."
+            return "Remote Unlock requires Tailscale or a QR-pinned TLS 1.3 connection."
         }
         return "Enter the Mac login password. It is used once and never stored."
     }
@@ -1218,6 +1375,9 @@ final class RemoteSessionHost {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
         }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before browsing Mac applications.")], status: 423))
+        }
         guard ComputerPermission.screenRecordingGranted else {
             return macControlDenied("Screen Recording permission is required to list streamable apps.")
         }
@@ -1228,6 +1388,9 @@ final class RemoteSessionHost {
     private func macControlLaunchApplication(_ request: LocalAPIServer.Request) async -> LocalAPIServer.RouteResult {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
+        }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before launching Mac applications.")], status: 423))
         }
         guard ComputerPermission.screenRecordingGranted else {
             return macControlDenied("Screen Recording permission is required to stream an application.")
@@ -1251,6 +1414,9 @@ final class RemoteSessionHost {
     private func macControlResizeApplication(_ request: LocalAPIServer.Request) async -> LocalAPIServer.RouteResult {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
+        }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before resizing Mac applications.")], status: 423))
         }
         guard ComputerPermission.screenRecordingGranted else {
             return macControlDenied("Screen Recording permission is required to stream an application.")
@@ -1279,6 +1445,9 @@ final class RemoteSessionHost {
     private func macControlCloseApplication(_ request: LocalAPIServer.Request) async -> LocalAPIServer.RouteResult {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
+        }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before closing Mac applications.")], status: 423))
         }
         let bundleIdentifier = request.bodyJSON?.objectValue?["bundleIdentifier"]?.stringValue ?? ""
         guard let normalizedBundleID = RemoteApplicationClosePolicy.normalizedBundleIdentifier(bundleIdentifier),
@@ -1480,10 +1649,13 @@ final class RemoteSessionHost {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
         }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before using the remote terminal.")], status: 423))
+        }
         let lines = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(32)) { continuation in
-            let task = Task.detached {
+            let outputTask = Task.detached {
                 for await chunk in RemoteMacTerminal.outputStream() {
-                    try Task.checkCancellation()
+                    if Task.isCancelled { break }
                     let snapshot = LFJSONValue.object([
                         "data": .string(chunk.base64EncodedString()),
                         "out": .string(String(decoding: chunk, as: UTF8.self))
@@ -1492,7 +1664,17 @@ final class RemoteSessionHost {
                 }
                 continuation.finish()
             }
-            continuation.onTermination = { _ in task.cancel() }
+            let heartbeatTask = Task.detached {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    if Task.isCancelled { break }
+                    continuation.yield(Data(": keep-alive\n\n".utf8))
+                }
+            }
+            continuation.onTermination = { _ in
+                outputTask.cancel()
+                heartbeatTask.cancel()
+            }
         }
         var response = LocalAPIServer.Response(status: 200, contentType: "text/event-stream; charset=utf-8")
         response.headers = Self.securityHeaders
@@ -1502,6 +1684,9 @@ final class RemoteSessionHost {
     private func macControlTerminal(_ request: LocalAPIServer.Request) -> LocalAPIServer.RouteResult {
         guard macControlAllowedHandler?() ?? false else {
             return macControlDenied("Mac Control is off on this Mac. Enable it in Remote Sessions.")
+        }
+        guard !ComputerPermission.sessionLocked else {
+            return .response(json(["error": .string("The Mac is locked. Unlock it before using the remote terminal.")], status: 423))
         }
         let object = request.bodyJSON?.objectValue
         switch object?["action"]?.stringValue {
@@ -1608,9 +1793,9 @@ final class RemoteSessionHost {
         guard request.body.count <= Self.maxUnlockBodyBytes else {
             return .response(json(["error": .string("Remote Unlock requests must be under 2 KB.")], status: 413))
         }
-        guard Self.isSecureRemoteUnlockPeer(request.remoteAddress) else {
+        guard Self.isSecureRemoteUnlockRequest(request) else {
             return .response(json([
-                "error": .string("Remote Unlock requires the encrypted Tailscale connection."),
+                "error": .string("Remote Unlock requires Tailscale or a QR-pinned TLS 1.3 connection."),
             ], status: 403))
         }
         guard macControlAllowedHandler?() ?? false else {
@@ -1692,8 +1877,8 @@ final class RemoteSessionHost {
         return .response(json([
             "token": .string(token),
             "expiresAt": .number(tokenExpiresAt.timeIntervalSince1970),
-            "product": .string("Vamp Assistant"),
-            "hostID": .string(hostID.uuidString),
+            "product": .string("Vamp Companion"),
+            "hostID": .string(effectiveHostID),
             "connectionEndpoints": connectionEndpointsJSON,
         ]))
     }
@@ -1716,7 +1901,7 @@ final class RemoteSessionHost {
         }
 
         if components.count == 3, request.method == "GET" {
-            guard let record = ownedRecord(id) else {
+            guard let record = readableRecord(id) else {
                 return .response(json(["error": .string("Session not found.")], status: 404))
             }
             return .response(json(sessionSnapshot(record).detail))
@@ -1738,7 +1923,7 @@ final class RemoteSessionHost {
             SessionStore.shared.delete(record)
             sessionSnapshotCache.removeValue(forKey: record.id)
             NotificationCenter.default.post(name: .remoteSessionsChanged, object: record.id)
-            return .response(json(["ok": .bool(true), "deleted": .bool(true)]))
+            return .response(json(["accepted": .bool(true), "ok": .bool(true), "deleted": .bool(true)]))
         }
 
         if components.count == 3, request.method == "PATCH" {
@@ -1765,11 +1950,11 @@ final class RemoteSessionHost {
             NotificationCenter.default.post(
                 name: .sessionTitleChanged, object: record.id, userInfo: ["title": title])
             NotificationCenter.default.post(name: .remoteSessionsChanged, object: record.id)
-            return .response(json(["ok": .bool(true), "title": .string(title)]))
+            return .response(json(["accepted": .bool(true), "ok": .bool(true), "title": .string(title)]))
         }
 
         if components.count == 4, components[3] == "events", request.method == "GET" {
-            guard ownedRecord(id) != nil else {
+            guard readableRecord(id) != nil else {
                 return .response(json(["error": .string("Session not found.")], status: 404))
             }
             guard let digest = tokenDigest(from: request) else { return unauthorized() }
@@ -2348,6 +2533,12 @@ final class RemoteSessionHost {
         }).count
     }
 
+    private func readableRecord(_ id: UUID) -> SessionRecord? {
+        guard let record = SessionStore.shared.load(id: id),
+              SessionStore.shared.validateWorkspaceBinding(record) else { return nil }
+        return record
+    }
+
     private func ownedRecord(_ id: UUID) -> SessionRecord? {
         guard let record = SessionStore.shared.load(id: id),
               record.source == .app,
@@ -2359,6 +2550,11 @@ final class RemoteSessionHost {
         pruneExpiredTokens()
         guard let digest = tokenDigest(from: request) else { return false }
         return tokens[digest] != nil
+    }
+
+    static func isSecureRemoteUnlockRequest(_ request: LocalAPIServer.Request) -> Bool {
+        if request.isTLS { return true }
+        return isSecureRemoteUnlockPeer(request.remoteAddress)
     }
 
     static func isSecureRemoteUnlockPeer(_ address: String) -> Bool {
@@ -2498,9 +2694,10 @@ final class RemoteSessionHost {
               origin.query == nil,
               origin.fragment == nil else { return false }
         let originPort = origin.port ?? (scheme == "https" ? 443 : 80)
-        let expectedPort = hostComponents.port ?? 80
+        let expectedPort = hostComponents.port ?? (request.isTLS ? 443 : 80)
+        let allowedPorts = Set([boundPort, tlsPort].compactMap { $0 })
         guard originPort == expectedPort,
-              expectedPort == boundPort else { return false }
+              allowedPorts.contains(expectedPort) else { return false }
 
         // The Host header alone is not an origin allowlist: a DNS-rebinding
         // page could make both Host and Origin attacker-controlled. Accept
@@ -2528,13 +2725,13 @@ final class RemoteSessionHost {
             case .command(let command):
                 preview = .object([
                     "kind": .string("command"),
-                    "content": .string(String(command.prefix(12_000))),
+                    "content": .string(SessionStore.redact(String(command.prefix(12_000)))),
                 ])
             case .diff(let diff, let path):
                 preview = .object([
                     "kind": .string("diff"),
                     "path": .string(path),
-                    "content": .string(String(diff.unified.prefix(12_000))),
+                    "content": .string(SessionStore.redact(String(diff.unified.prefix(12_000)))),
                     "added": .number(Double(diff.addedCount)),
                     "removed": .number(Double(diff.removedCount)),
                 ])
@@ -2543,7 +2740,7 @@ final class RemoteSessionHost {
                 "kind": .string("approval"),
                 "requestID": .string(approval.id.uuidString),
                 "toolName": .string(approval.invocation.name),
-                "summary": .string(String(approval.invocation.summary.prefix(12_000))),
+                "summary": .string(SessionStore.redact(String(approval.invocation.summary.prefix(12_000)))),
                 "preview": preview,
             ])
         }
@@ -2552,7 +2749,7 @@ final class RemoteSessionHost {
             return .object([
                 "kind": .string("question"),
                 "requestID": .string(requestID.uuidString),
-                "content": .string(String(question.prefix(12_000))),
+                "content": .string(SessionStore.redact(String(question.prefix(12_000)))),
                 "options": .array(sessions.pendingQuestionChoices.map { .string($0) }),
             ])
         }
@@ -2560,7 +2757,7 @@ final class RemoteSessionHost {
             return .object([
                 "kind": .string("plan"),
                 "requestID": sessions.pendingPlanRequestID.map { .string($0.uuidString) } ?? .null,
-                "content": .string(String(plan.prefix(16_000))),
+                "content": .string(SessionStore.redact(String(plan.prefix(16_000)))),
             ])
         }
         return .null
@@ -2575,11 +2772,17 @@ final class RemoteSessionHost {
     private func recordPairFailure(from address: String) {
         prunePairFailures()
         let now = Date()
+        if pairFailuresByAddress.count >= 512, pairFailuresByAddress[address] == nil,
+           let oldest = pairFailuresByAddress.min(by: { $0.value.firstAt < $1.value.firstAt })?.key {
+            pairFailuresByAddress.removeValue(forKey: oldest)
+        }
         var window = pairFailuresByAddress[address] ?? PairFailureWindow(count: 0, firstAt: now)
         window.count += 1
         pairFailuresByAddress[address] = window
         if window.count >= Self.maxPairFailuresPerWindow {
-            rotatePairingCode()
+            // Preserve the failure lockout window so subsequent brute-force attempts
+            // receive HTTP 429 instead of resetting the counter to 0.
+            rotatePairingCode(clearFailures: false)
         }
     }
 
@@ -2667,12 +2870,7 @@ final class RemoteSessionHost {
     }
 
     private static func makePairingCode() -> String {
-        var value: UInt32 = 0
-        let status = withUnsafeMutableBytes(of: &value) { buffer in
-            SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
-        }
-        let number = status == errSecSuccess ? Int(value % 1_000_000) : Int.random(in: 0...999_999)
-        return String(format: "%06d", number)
+        String(format: "%06u", arc4random_uniform(1_000_000))
     }
 
     private static func makeToken() -> String {

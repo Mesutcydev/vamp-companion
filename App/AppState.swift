@@ -75,8 +75,10 @@ final class AppState: ObservableObject {
     private var pressureCoordinator: MemoryPressureCoordinator?
     private var statsTask: Task<Void, Never>?
     private var thermalTask: Task<Void, Never>?
+    private var apiServerSyncTask: Task<Void, Never>?
     private var remoteSessionSyncTask: Task<Void, Never>?
     private var remoteNetworkMonitorTask: Task<Void, Never>?
+    private var didRefreshCodexForRemoteHost = false
     private var cancellables: Set<AnyCancellable> = []
     /// Each specialist owns a separate transcript/controller/engine router.
     /// Keeping these runtimes out of the foreground session is what permits
@@ -95,9 +97,16 @@ final class AppState: ObservableObject {
     @Published var sessionStorageLocked = false
     @Published var remotePairingCode = ""
     @Published var remotePairingURL: String?
+    @Published var remoteTLSPairingURL: String?
+    @Published var remoteLegacyPairingURL: String?
     @Published var remoteSessionURL: String?
     @Published var remoteLocalPairingURL: String?
+    @Published var remoteLocalTLSPairingURL: String?
+    @Published var remoteLocalLegacyPairingURL: String?
     @Published var remoteLocalSessionURL: String?
+    @Published var remoteTLSPort: Int?
+    @Published var remoteTLSFingerprint: String?
+    @Published var remoteBonjourActive = false
     @Published var remotePairingExpiresAt: Date?
     @Published var remotePairedClientCount = 0
     @Published var remoteNetworkKind: RemoteNetworkKind?
@@ -1282,16 +1291,14 @@ final class AppState: ObservableObject {
 
     private func startStatsRefresh() {
         statsTask = Task { [weak self] in
+            let step: UInt64 = 64 * 1024 * 1024 // 64 MiB quantization avoids idle whole-tree redraw churn
             while !Task.isCancelled {
                 guard let self else { return }
-                // @Published emits in willSet, so writing an unchanged sample
-                // still invalidates every observer — and this loop runs
-                // forever at 2 Hz, idle or hidden. Compare before writing: on a
-                // stable machine the readout now publishes nothing until a
-                // value actually changes.
-                let footprint = MemoryAdvisor.processFootprint
+                let rawFootprint = MemoryAdvisor.processFootprint
+                let footprint = (rawFootprint / step) * step
                 if footprint != self.currentFootprint { self.currentFootprint = footprint }
-                let budget = MemoryAdvisor.availableBudget
+                let rawBudget = MemoryAdvisor.availableBudget
+                let budget = (rawBudget / step) * step
                 if budget != self.availableBudget { self.availableBudget = budget }
                 let stats = await self.engine.stats
                 if stats.usageSerial > self.lastUsageSerial {
@@ -1299,16 +1306,17 @@ final class AppState: ObservableObject {
                     self.sessionUsage.add(prompt: stats.promptTokens, completion: stats.generatedTokens)
                 }
                 if stats != self.lastEngineStats { self.lastEngineStats = stats }
-                try? await Task.sleep(for: .seconds(2))
+                let idle = !self.sessions.isRunning && self.activeModelID == nil
+                try? await Task.sleep(for: .seconds(idle ? 6 : 2))
             }
         }
 
-        // Thermal changes are forwarded directly to the engine, without
-        // waiting for the stats poll: critical heat cancels generation and
-        // stops the agent.
+        // Thermal changes are forwarded directly to the engine without retaining
+        // `self` strongly across the infinite AsyncStream loop.
+        let thermalMonitor = self.thermal
         thermalTask = Task { [weak self] in
-            guard let self else { return }
-            for await state in self.thermal.$effectiveState.values {
+            for await state in thermalMonitor.$effectiveState.values {
+                guard let self else { return }
                 if state == .critical {
                     await self.engine.cancelGeneration()
                     self.sessions.stop()
@@ -1614,9 +1622,10 @@ final class AppState: ObservableObject {
     /// Reconciles the running server with the Settings toggle + port. Called
     /// whenever either changes; idempotent otherwise.
     private func syncAPIServer() {
+        apiServerSyncTask?.cancel()
         let enabled = settings.apiServerEnabled
         let port = settings.apiServerPort
-        Task { [weak self] in
+        apiServerSyncTask = Task { [weak self] in
             guard let self else { return }
             if enabled {
                 await self.startAPIServer(port: port)
@@ -1687,7 +1696,8 @@ final class AppState: ObservableObject {
                 port: port,
                 allowLAN: allowLAN ?? settings.remoteSessionAllowLAN)
             guard !Task.isCancelled else { return }
-            if !CompanionDistribution.isAppStore, codexAccount.models.isEmpty {
+            if !CompanionDistribution.isAppStore, !didRefreshCodexForRemoteHost, codexAccount.models.isEmpty {
+                didRefreshCodexForRemoteHost = true
                 await codexAccount.refresh()
             }
             remoteSessionRunning = remoteSessionHost.isRunning
@@ -1734,17 +1744,31 @@ final class AppState: ObservableObject {
     private func refreshRemoteSessionSnapshot() {
         let pairingCode = remoteSessionHost.pairingCode
         let pairingURL = remoteSessionHost.pairingURL
+        let tlsPairingURL = remoteSessionHost.tlsPairingURL
+        let legacyPairingURL = remoteSessionHost.legacyPairingURL
         let browserURL = remoteSessionHost.browserURL
         let localPairingURL = remoteSessionHost.localNetworkPairingURL
+        let localTLSPairingURL = remoteSessionHost.localNetworkTLSPairingURL
+        let localLegacyPairingURL = remoteSessionHost.localNetworkLegacyPairingURL
         let localBrowserURL = remoteSessionHost.localNetworkURL
+        let tlsPort = remoteSessionHost.tlsPort
+        let tlsFingerprint = remoteSessionHost.tlsFingerprint
+        let bonjourActive = remoteSessionHost.isRunning && tlsPort != nil && settings.remoteSessionAllowLAN
         let pairingExpiresAt = remoteSessionHost.pairingExpiresAt
         let pairedClientCount = remoteSessionHost.pairedClientCount
         let networkKind = remoteSessionHost.networkKind
         if remotePairingCode != pairingCode { remotePairingCode = pairingCode }
         if remotePairingURL != pairingURL { remotePairingURL = pairingURL }
+        if remoteTLSPairingURL != tlsPairingURL { remoteTLSPairingURL = tlsPairingURL }
+        if remoteLegacyPairingURL != legacyPairingURL { remoteLegacyPairingURL = legacyPairingURL }
         if remoteSessionURL != browserURL { remoteSessionURL = browserURL }
         if remoteLocalPairingURL != localPairingURL { remoteLocalPairingURL = localPairingURL }
+        if remoteLocalTLSPairingURL != localTLSPairingURL { remoteLocalTLSPairingURL = localTLSPairingURL }
+        if remoteLocalLegacyPairingURL != localLegacyPairingURL { remoteLocalLegacyPairingURL = localLegacyPairingURL }
         if remoteLocalSessionURL != localBrowserURL { remoteLocalSessionURL = localBrowserURL }
+        if remoteTLSPort != tlsPort { remoteTLSPort = tlsPort }
+        if remoteTLSFingerprint != tlsFingerprint { remoteTLSFingerprint = tlsFingerprint }
+        if remoteBonjourActive != bonjourActive { remoteBonjourActive = bonjourActive }
         if remotePairingExpiresAt != pairingExpiresAt { remotePairingExpiresAt = pairingExpiresAt }
         if remotePairedClientCount != pairedClientCount { remotePairedClientCount = pairedClientCount }
         if remoteNetworkKind != networkKind { remoteNetworkKind = networkKind }

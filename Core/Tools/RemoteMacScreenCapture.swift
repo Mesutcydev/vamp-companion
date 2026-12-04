@@ -94,11 +94,34 @@ final class RemoteMacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, 
         var geometryRestartPending = false
     }
 
+    private final class WeakCapture: @unchecked Sendable {
+        weak var value: RemoteMacScreenCapture?
+        init(_ value: RemoteMacScreenCapture) { self.value = value }
+    }
+
+    private static let activeCaptures = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: WeakCapture]())
+
+    static func requestKeyframeAll() {
+        let targets: [RemoteMacScreenCapture] = activeCaptures.withLock { table in
+            table = table.filter { $0.value.value != nil }
+            return table.values.compactMap(\.value)
+        }
+        for capture in targets {
+            capture.requestKeyframe()
+        }
+    }
+
+    func requestKeyframe() {
+        encoder.forceKeyframe()
+    }
+
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let encoder = RemoteH264Encoder()
 
     override init() {
         super.init()
+        let key = ObjectIdentifier(self)
+        Self.activeCaptures.withLock { $0[key] = WeakCapture(self) }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(sessionDidResignActive),
@@ -112,6 +135,8 @@ final class RemoteMacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     deinit {
+        let key = ObjectIdentifier(self)
+        Self.activeCaptures.withLock { _ = $0.removeValue(forKey: key) }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
     }
@@ -303,6 +328,7 @@ final class RemoteMacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
                 if !keepFallback {
                     try? await fallback.stopCapture()
+                    encoder.invalidate()
                 }
                 return
             }
@@ -317,6 +343,7 @@ final class RemoteMacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, 
             }
             if !keepStream {
                 try? await next.stopCapture()
+                encoder.invalidate()
             }
         } catch {
             finishListeners()
@@ -354,6 +381,10 @@ final class RemoteMacScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
+        guard !ComputerPermission.sessionLocked else {
+            finishListeners()
+            return
+        }
         let hasListeners = state.withLock { !$0.continuations.isEmpty }
         guard hasListeners else { return }
         guard Self.isCompleteFrame(sampleBuffer) else { return }

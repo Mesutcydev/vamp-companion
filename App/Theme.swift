@@ -153,7 +153,7 @@ enum Theme {
     static let rose = CompanionBrand.accentInk
 
     // Semantic ink, not decorative fills. Signal LEDs use Instrument tokens.
-    static let positive = CompanionBrand.ink
+    static let positive = CompanionBrand.green
     static let negative = CompanionBrand.accentInk
     static let controlStrong = Color.fixed(0x686868)
     static let statusNeutral = Color.fixed(0x8E8E93)
@@ -174,7 +174,7 @@ enum Theme {
     static var accentSoft: Color { accent.opacity(0.14) }
 
     static let success = positive
-    static let warning = CompanionBrand.secondary
+    static let warning = CompanionBrand.amber
     static let danger  = negative
     static let info = CompanionBrand.secondary
 

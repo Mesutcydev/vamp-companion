@@ -88,6 +88,8 @@ public actor LocalAPIServer {
         /// exposed so a network-facing feature can apply per-client limits
         /// without trusting a forwarded header.
         public let remoteAddress: String
+        /// True when the request arrived over the TLS 1.3 `LocalTLSServer`.
+        public let isTLS: Bool
 
         public init(
             method: String,
@@ -95,7 +97,8 @@ public actor LocalAPIServer {
             query: [String: String] = [:],
             headers: [String: String] = [:],
             body: Data = Data(),
-            remoteAddress: String = "unknown"
+            remoteAddress: String = "unknown",
+            isTLS: Bool = false
         ) {
             self.method = method
             self.path = path
@@ -103,6 +106,7 @@ public actor LocalAPIServer {
             self.headers = headers
             self.body = body
             self.remoteAddress = remoteAddress
+            self.isTLS = isTLS
         }
 
         public var bodyJSON: LFJSONValue? {
@@ -185,6 +189,8 @@ public actor LocalAPIServer {
     /// `shutdown` wakes a connection blocked in `read()` during `stop()`;
     /// `serveConnection` remains responsible for the final `close()`.
     private var connectionFDs: [UUID: Int32] = [:]
+    private var connectionAddresses: [UUID: String] = [:]
+    private static let maxConnectionsPerPeer = 16
     private(set) public var isRunning = false
     /// The real bound port — differs from config.port when it was 0.
     private(set) public var actualPort: Int = 0
@@ -225,6 +231,7 @@ public actor LocalAPIServer {
 
         let fd = socket(config.bindIPv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw ServerError.bindFailed(errno) }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
         var reuse: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
@@ -289,13 +296,20 @@ public actor LocalAPIServer {
             guard let self else { return nil }
             return await self.defaultRoute(for: request)
         }
-        // The accept loop must NOT run on the actor — accept() blocks. A
-        // detached task blocks its own thread instead, and closing the
+        // The accept loop must NOT run on the actor — accept() blocks. It
+        // waits on a GCD thread (a detached task would still park one of the
+        // few cooperative threads for the app's lifetime), and closing the
         // listener socket in stop() ends the loop.
         acceptTask = Task.detached(priority: .userInitiated) { [weak self] in
-            while true {
-                let (clientFD, remoteAddress) = Self.acceptClient(fd)
-                guard clientFD >= 0 else { return }  // listener closed or fatal errno
+            while !Task.isCancelled {
+                let (clientFD, remoteAddress, err) = await offCooperativePool { Self.acceptClient(fd) }
+                if clientFD < 0 {
+                    if err == EINTR || err == ECONNABORTED || err == EAGAIN || err == EWOULDBLOCK {
+                        try? await Task.sleep(for: .milliseconds(5))
+                        continue
+                    }
+                    return  // listener closed or fatal errno
+                }
                 await self?.handleAccepted(
                     clientFD,
                     remoteAddress: remoteAddress,
@@ -325,7 +339,7 @@ public actor LocalAPIServer {
                 }
             }
         }
-        Log.app.info("[api] Local API server listening on http://127.0.0.1:\(self.actualPort, privacy: .public)")
+        Log.app.info("[api] Local API server listening on http://\(self.config.bindHost, privacy: .public):\(self.actualPort, privacy: .public)")
     }
 
     public func stop() async {
@@ -343,6 +357,7 @@ public actor LocalAPIServer {
         for task in connectionTasks.values { task.cancel() }
         connectionTasks.removeAll()
         connectionFDs.removeAll()
+        connectionAddresses.removeAll()
         Log.app.info("[api] Local API server stopped")
     }
 
@@ -363,6 +378,18 @@ public actor LocalAPIServer {
             Log.app.warning("[api] Connection limit reached; rejecting \(remoteAddress, privacy: .public)")
             return
         }
+        let isLoopbackPeer = remoteAddress == "127.0.0.1" || remoteAddress == "::1"
+        if !isLoopbackPeer {
+            let peerCount = connectionAddresses.values.reduce(into: 0) { count, addr in
+                if addr == remoteAddress { count += 1 }
+            }
+            if peerCount >= Self.maxConnectionsPerPeer {
+                _ = shutdown(fd, SHUT_RDWR)
+                close(fd)
+                Log.app.warning("[api] Per-peer connection limit reached; rejecting \(remoteAddress, privacy: .public)")
+                return
+            }
+        }
         Self.applySocketTimeout(fd, seconds: config.socketTimeoutSeconds)
         let connectionID = UUID()
         let task = Task.detached(priority: .utility) { [weak self] in
@@ -380,14 +407,16 @@ public actor LocalAPIServer {
         }
         connectionTasks[connectionID] = task
         connectionFDs[connectionID] = fd
+        connectionAddresses[connectionID] = remoteAddress
     }
 
     private func connectionFinished(_ id: UUID) {
         connectionTasks.removeValue(forKey: id)
         connectionFDs.removeValue(forKey: id)
+        connectionAddresses.removeValue(forKey: id)
     }
 
-    private nonisolated static func acceptClient(_ fd: Int32) -> (Int32, String) {
+    private nonisolated static func acceptClient(_ fd: Int32) -> (Int32, String, Int32) {
         var storage = sockaddr_storage()
         var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
         let clientFD = withUnsafeMutablePointer(to: &storage) { pointer in
@@ -395,8 +424,11 @@ public actor LocalAPIServer {
                 accept(fd, address, &length)
             }
         }
-        guard clientFD >= 0 else { return (clientFD, "unknown") }
-        return (clientFD, numericAddress(storage, length: length))
+        guard clientFD >= 0 else { return (clientFD, "unknown", errno) }
+        _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        return (clientFD, numericAddress(storage, length: length), 0)
     }
 
     private nonisolated static func applySocketTimeout(_ fd: Int32, seconds: Int) {
@@ -456,8 +488,14 @@ public actor LocalAPIServer {
         activity: ActivityBox
     ) async {
         defer { close(fd) }
+        var leftover = Data()
         while !Task.isCancelled {
-            guard let request = await readRequest(fd, remoteAddress: remoteAddress, maxBodyBytes: maxBodyBytes) else { return }
+            guard let request = await readRequest(
+                fd,
+                remoteAddress: remoteAddress,
+                maxBodyBytes: maxBodyBytes,
+                leftover: &leftover)
+            else { return }
             activity.lastActivity = Date()
             // CORS: browser-based clients (e.g. lattice-composer) need these
             // on every response, errors included.
@@ -468,7 +506,7 @@ public actor LocalAPIServer {
             if let bearerToken, request.path != "/health" && request.path != "/healthz" {
                 let header = request.headers["authorization"] ?? ""
                 let expected = "Bearer \(bearerToken)"
-                guard header == expected else {
+                guard constantTimeEqual(header, expected) else {
                     let status = header.isEmpty ? 401 : 403
                     await writeResponse(fd, .json(
                         OpenAIRoutes.errorJSON(message: "Invalid or missing bearer token.", type: "authentication_error"),
@@ -510,15 +548,40 @@ public actor LocalAPIServer {
     // MARK: Request parsing
 
     static let maxBodyBytes = 32 * 1024 * 1024  // default 32 MiB request cap
+    private static let maxHeaderBytes = 32 * 1024  // 32 KiB header cap (Slowloris defense)
+    private static let headerDeadlineSeconds: TimeInterval = 5.0
 
-    private static func readRequest(_ fd: Int32, remoteAddress: String, maxBodyBytes: Int) async -> Request? {
-        var buffer = Data()
-        var headerEnd: Int?
+    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        let count = max(a.count, b.count)
+        var diff = UInt8(a.count ^ b.count)
+        for index in 0..<count {
+            diff |= (index < a.count ? a[index] : 0) ^ (index < b.count ? b[index] : 0)
+        }
+        return diff == 0
+    }
+
+    private static func readRequest(
+        _ fd: Int32,
+        remoteAddress: String,
+        maxBodyBytes: Int,
+        leftover: inout Data
+    ) async -> Request? {
+        var buffer = leftover
+        leftover.removeAll(keepingCapacity: true)
+        var headerEnd = indexOfHeaderEnd(buffer)
+        var headerStart: Date? = buffer.isEmpty ? nil : Date()
         while headerEnd == nil {
-            guard let chunk = await readChunk(fd, limit: 65_536) else { return nil }
+            guard let chunk = await readChunk(fd, limit: 16_384) else { return nil }
             if chunk.isEmpty { return nil }  // clean EOF before a complete request
+            let now = Date()
+            if headerStart == nil { headerStart = now }
+            if let started = headerStart, now.timeIntervalSince(started) > headerDeadlineSeconds {
+                return nil
+            }
             buffer.append(chunk)
-            if buffer.count > 1_048_576 { return nil }  // header section cap: 1 MiB
+            if buffer.count > maxHeaderBytes { return nil }
             headerEnd = indexOfHeaderEnd(buffer)
         }
         guard let split = headerEnd else { return nil }
@@ -532,10 +595,15 @@ public actor LocalAPIServer {
         let method = String(parts[0]).uppercased()
         let target = String(parts[1])
         var headers: [String: String] = [:]
+        var seenContentLength = false
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = String(line[line.startIndex..<colon]).lowercased()
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if name == "content-length" {
+                if seenContentLength { return nil }  // reject duplicate Content-Length (RFC 9112 §6.3)
+                seenContentLength = true
+            }
             headers[name] = value
         }
 
@@ -559,6 +627,8 @@ public actor LocalAPIServer {
             body.append(chunk)
         }
         if body.count > contentLength {
+            // Preserve pipelined/subsequent request bytes on keep-alive sockets.
+            leftover = Data(body.dropFirst(contentLength))
             body = Data(body.prefix(contentLength))
         }
         let (path, query) = splitTarget(target)
@@ -602,7 +672,7 @@ public actor LocalAPIServer {
     /// Blocking read isolated on a utility thread. Returns nil on error,
     /// empty Data on clean EOF.
     private static func readChunk(_ fd: Int32, limit: Int) async -> Data? {
-        await Task.detached(priority: .utility) { () -> Data? in
+        await offCooperativePool(qos: .utility) { () -> Data? in
             let buffer = UnsafeMutableRawPointer.allocate(byteCount: limit, alignment: 8)
             defer { buffer.deallocate() }
             var n = -1
@@ -611,7 +681,7 @@ public actor LocalAPIServer {
             } while n < 0 && errno == EINTR
             guard n > 0 else { return n == 0 ? Data() : nil }
             return Data(bytes: buffer, count: n)
-        }.value
+        }
     }
 
     // MARK: Response writing
@@ -670,7 +740,7 @@ public actor LocalAPIServer {
     /// Blocking writes isolated on a utility thread.
     private static func writeAll(_ fd: Int32, _ data: Data) async -> Bool {
         guard !data.isEmpty else { return true }
-        return await Task.detached(priority: .utility) {
+        return await offCooperativePool(qos: .utility) {
             var offset = 0
             let bytes = [UInt8](data)
             while offset < bytes.count {
@@ -688,7 +758,7 @@ public actor LocalAPIServer {
                 offset += written
             }
             return true
-        }.value
+        }
     }
 
     private static func reason(for status: Int) -> String {
@@ -707,5 +777,19 @@ public actor LocalAPIServer {
         case 503: "Service Unavailable"
         default: "Unknown"
         }
+    }
+}
+
+/// Runs a blocking call (accept, read, write, `availableData`) on a GCD thread.
+/// Swift concurrency has one cooperative thread per core; a task parked in a
+/// syscall holds one until it returns, and the API server, MCP clients and the
+/// Codex app server each held one for their whole lifetime. GCD grows its pool
+/// for blocked work, so that is where waiting belongs.
+func offCooperativePool<T: Sendable>(
+    qos: DispatchQoS.QoSClass = .userInitiated,
+    _ work: @escaping @Sendable () -> T
+) async -> T {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: qos).async { continuation.resume(returning: work()) }
     }
 }
