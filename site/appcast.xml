@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Vamp Companion</title>
         <item>
+            <title>0.2.0</title>
+            <pubDate>Fri, 04 Dec 2026 14:01:43 +0300</pubDate>
+            <link>https://mesutcydev.github.io/vamp-companion/</link>
+            <sparkle:version>15</sparkle:version>
+            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/Mesutcydev/vamp-companion/releases/download/v0.2.0/Vamp-Companion-0.2.0-build-15-public.zip" length="41355346" type="application/octet-stream" sparkle:edSignature="TGMzcn7NuF6EjFyvM5Rn8+/34Qzu/0yXhIPGwoKsuHTkvecZQRYacwH/J2/u3Nc2lxHV8m7pgcyPOtBrqpnNAg=="/>
+        </item>
+        <item>
             <title>0.1.10</title>
             <pubDate>Tue, 10 Nov 2026 12:02:50 +0300</pubDate>
             <link>https://mesutcydev.github.io/vamp-companion/</link>
@@ -108,6 +118,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: nthXN3WXNGgZcILiC6N5jedVo8B95d9ybTzsdJ0ioVxpFPKYMYO4LKUnk83+gfPB+kOPfsRrtgCeNp/YWXAgCA==
-length: 8250
+edSignature: iJYna3k3u29dXYXQfmhlWuXrmmYMImLihdyTE+rnGOcUYt41NoHCb7+klIy/FLy4iDB/tK1/x36R5loClU51DQ==
+length: 9032
 -->
